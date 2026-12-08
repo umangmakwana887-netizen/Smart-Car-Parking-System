@@ -1,0 +1,246 @@
+/*
+  SMART PARKING SYSTEM  (ESP32 + 6 IR sensors + 1 MG90S servo)
+
+  Sensors (index): 0-3 = parking slots 1-4, 4 = entry sensor, 5 = exit sensor
+  Gate: one servo gate used for both entering and leaving.
+
+  Rules:
+   - Car at ENTRY sensor and a free slot exists  -> gate opens
+   - Car at ENTRY sensor and parking is FULL     -> gate stays closed
+   - Car at EXIT sensor                          -> gate opens (leaving is always allowed)
+   - Gate closes only after nobody is near it for CLOSE_DELAY ms
+   - Live status is shown on a web page (open the ESP32's IP in Chrome)
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESP32Servo.h>
+
+// ====== 1) CHANGE THESE TWO LINES ======
+const char* WIFI_SSID = "UMANG";
+const char* WIFI_PASS = "000000000";
+// =======================================
+
+// ====== Pins ======
+const int NUM_SENSORS = 6;
+const int SENSOR_PINS[NUM_SENSORS] = {13, 14, 27, 26, 25, 33};
+//                                    S1  S2  S3  S4  ENTRY EXIT
+const int SLOT_COUNT  = 4;
+const int ENTRY_INDEX = 4;
+const int EXIT_INDEX  = 5;
+const int SERVO_PIN   = 18;
+
+// ====== Settings you can tweak ======
+const int  GATE_CLOSED_ANGLE = 0;      // degrees when gate is down
+const int  GATE_OPEN_ANGLE   = 90;     // degrees when gate is up
+const unsigned long CLOSE_DELAY = 2500;  // ms to wait before closing
+const unsigned long DEBOUNCE_MS = 150;   // ignore flickers shorter than this
+const int  DETECT_LEVEL = LOW;         // most IR modules give LOW when they see something.
+                                       // If your readings are reversed, change LOW to HIGH.
+
+Servo gateServo;
+WebServer server(80);
+
+bool detected[NUM_SENSORS];
+bool lastRaw[NUM_SENSORS];
+unsigned long lastChange[NUM_SENSORS];
+
+bool gateOpen = false;
+unsigned long lastBusy = 0;
+unsigned long lastWifiTry = 0;
+
+// ---------- Web page ----------
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Parking</title>
+<style>
+  body{font-family:Arial,sans-serif;background:#111827;color:#f9fafb;margin:0;padding:20px;text-align:center}
+  h1{margin:0 0 5px}
+  .sub{color:#9ca3af;margin-bottom:20px}
+  .banner{padding:14px;border-radius:12px;font-size:22px;font-weight:bold;margin:15px auto;max-width:600px}
+  .ok{background:#065f46}.full{background:#991b1b}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:15px;max-width:600px;margin:auto}
+  .slot{padding:30px 10px;border-radius:14px;font-size:20px;font-weight:bold}
+  .free{background:#16a34a}.busy{background:#dc2626}
+  .info{max-width:600px;margin:20px auto;background:#1f2937;padding:15px;border-radius:12px;font-size:18px}
+</style>
+</head>
+<body>
+  <h1>&#x1F697; Smart Parking</h1>
+  <div class="sub">Live status</div>
+  <div id="banner" class="banner ok">Loading...</div>
+  <div class="grid">
+    <div id="s0" class="slot free">Slot 1</div>
+    <div id="s1" class="slot free">Slot 2</div>
+    <div id="s2" class="slot free">Slot 3</div>
+    <div id="s3" class="slot free">Slot 4</div>
+  </div>
+  <div class="info">
+    Free slots: <b id="free">-</b> / 4<br>
+    Gate: <b id="gate">-</b><br>
+    Car at entry: <b id="entry">-</b> | Car at exit: <b id="exit">-</b>
+  </div>
+<script>
+async function update(){
+  try{
+    const r = await fetch('/status');
+    const d = await r.json();
+    for(let i=0;i<4;i++){
+      const el=document.getElementById('s'+i);
+      el.className='slot '+(d.slots[i]?'busy':'free');
+      el.innerText='Slot '+(i+1)+(d.slots[i]?' - OCCUPIED':' - FREE');
+    }
+    document.getElementById('free').innerText=d.free;
+    document.getElementById('gate').innerText=d.gate;
+    document.getElementById('entry').innerText=d.entry?'YES':'no';
+    document.getElementById('exit').innerText=d.exit?'YES':'no';
+    const b=document.getElementById('banner');
+    if(d.full){b.className='banner full';b.innerText='PARKING FULL - ENTRY CLOSED';}
+    else{b.className='banner ok';b.innerText='Space available';}
+  }catch(e){
+    const b=document.getElementById('banner');
+    b.className='banner full';b.innerText='Connection lost...';
+  }
+}
+update();
+setInterval(update,1000);
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ---------- Helpers ----------
+int occupiedCount() {
+  int n = 0;
+  for (int i = 0; i < SLOT_COUNT; i++) if (detected[i]) n++;
+  return n;
+}
+
+void updateSensors() {
+  unsigned long now = millis();
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    bool raw = (digitalRead(SENSOR_PINS[i]) == DETECT_LEVEL);
+    if (raw != lastRaw[i]) {
+      lastRaw[i] = raw;
+      lastChange[i] = now;
+    }
+    if (now - lastChange[i] >= DEBOUNCE_MS) {
+      detected[i] = raw;
+    }
+  }
+}
+
+void openGate() {
+  if (!gateOpen) {
+    gateServo.write(GATE_OPEN_ANGLE);
+    gateOpen = true;
+    Serial.println("Gate OPEN");
+  }
+}
+
+void closeGate() {
+  if (gateOpen) {
+    gateServo.write(GATE_CLOSED_ANGLE);
+    gateOpen = false;
+    Serial.println("Gate CLOSED");
+  }
+}
+
+void updateGate() {
+  unsigned long now = millis();
+  bool entryCar = detected[ENTRY_INDEX];
+  bool exitCar  = detected[EXIT_INDEX];
+  bool full     = (occupiedCount() >= SLOT_COUNT);
+
+  bool wantOpen = exitCar || (entryCar && !full);
+
+  if (wantOpen) {
+    openGate();
+    lastBusy = now;
+  } else if (gateOpen) {
+    // Never close on top of a car that is standing at the gate
+    if (entryCar || exitCar) {
+      lastBusy = now;
+    } else if (now - lastBusy >= CLOSE_DELAY) {
+      closeGate();
+    }
+  }
+}
+
+// ---------- Web handlers ----------
+void handleRoot() {
+  server.send_P(200, "text/html", PAGE);
+}
+
+void handleStatus() {
+  int occ = occupiedCount();
+  String json = "{\"slots\":[";
+  for (int i = 0; i < SLOT_COUNT; i++) {
+    json += detected[i] ? "1" : "0";
+    if (i < SLOT_COUNT - 1) json += ",";
+  }
+  json += "],\"occupied\":" + String(occ);
+  json += ",\"free\":" + String(SLOT_COUNT - occ);
+  json += ",\"full\":" + String(occ >= SLOT_COUNT ? "true" : "false");
+  json += ",\"gate\":\"" + String(gateOpen ? "OPEN" : "CLOSED") + "\"";
+  json += ",\"entry\":" + String(detected[ENTRY_INDEX] ? "true" : "false");
+  json += ",\"exit\":" + String(detected[EXIT_INDEX] ? "true" : "false");
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+// ---------- Setup & loop ----------
+void setup() {
+ Serial.begin(9600);
+  delay(500);
+  Serial.println("\n=== Smart Parking Starting ===");
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    pinMode(SENSOR_PINS[i], INPUT);
+    lastRaw[i] = false;
+    detected[i] = false;
+    lastChange[i] = millis();
+  }
+
+  ESP32PWM::allocateTimer(0);
+  gateServo.setPeriodHertz(50);
+  gateServo.attach(SERVO_PIN, 500, 2400);
+  gateServo.write(GATE_CLOSED_ANGLE);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting to WiFi");
+  unsigned long startTry = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startTry < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi connected!");
+    Serial.print("Open this address in Chrome:  http://");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWiFi NOT connected (will keep trying). Gate still works!");
+  }
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.begin();
+}
+
+void loop() {
+  updateSensors();
+  updateGate();
+  server.handleClient();
+
+  // Reconnect if WiFi drops
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 10000) {
+    lastWifiTry = millis();
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+}
